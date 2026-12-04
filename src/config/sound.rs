@@ -47,6 +47,7 @@ pub struct AgentSoundOverrides {
     pub letta: AgentSoundSetting,
     pub maki: AgentSoundSetting,
     pub muse: AgentSoundSetting,
+    pub solen: AgentSoundSetting,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -146,6 +147,7 @@ impl AgentSoundOverrides {
             Some(Agent::Letta) => self.letta,
             Some(Agent::Maki) => self.maki,
             Some(Agent::Muse) => self.muse,
+            Some(Agent::Solen) => self.solen,
             None => AgentSoundSetting::Default,
         }
     }
@@ -188,6 +190,7 @@ impl Default for AgentSoundOverrides {
             letta: AgentSoundSetting::Default,
             maki: AgentSoundSetting::Default,
             muse: AgentSoundSetting::Default,
+            solen: AgentSoundSetting::Default,
         }
     }
 }
@@ -237,6 +240,14 @@ claude = "on"
             overrides.for_agent(Some(Agent::Letta)),
             AgentSoundSetting::On
         );
+    }
+
+    #[test]
+    fn solen_sound_override_is_used() {
+        assert!(SoundConfig::default().allows(Some(Agent::Solen)));
+        let config: Config = toml::from_str("[ui.sound.agents]\nsolen = \"off\"").unwrap();
+        assert!(!config.ui.sound.allows(Some(Agent::Solen)));
+        assert!(config.ui.sound.allows(Some(Agent::Claude)));
     }
 
     #[test]

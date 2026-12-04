@@ -405,6 +405,23 @@ mod tests {
     }
 
     #[test]
+    fn solen_tui_can_report_a_resume_command() {
+        let resume = ReportedAgentResume {
+            source: "solen-tui".into(),
+            agent: "solen".into(),
+            argv: argv(&["solen-tui", "--resume", "solen-session"]),
+        };
+        assert!(validate_resume_argv(&resume.argv).is_ok());
+        assert!(!is_reserved_native_state_source(
+            &resume.source,
+            &resume.agent
+        ));
+        let plan = resume.plan(Path::new("workspace"));
+        assert_eq!(plan.agent, "solen");
+        assert_eq!(plan.argv, resume.argv);
+    }
+
+    #[test]
     fn native_state_reservation_excludes_full_lifecycle_sources() {
         assert!(is_reserved_native_state_source("herdr:claude", "claude"));
         assert!(is_reserved_native_state_source("herdr:codex", "codex"));

@@ -104,6 +104,25 @@ fn known_agent_no_match_defaults_to_idle_fallback() {
 }
 
 #[test]
+fn solen_has_no_screen_manifest_and_does_not_default_to_idle() {
+    assert_eq!(Agent::SCREEN_MANIFEST_AGENTS.len(), 22);
+    assert!(!Agent::SCREEN_MANIFEST_AGENTS.contains(&Agent::Solen));
+
+    let explain = explain(Agent::Solen, "");
+    assert_eq!(explain.agent.as_deref(), Some("solen"));
+    assert_eq!(explain.state, AgentState::Unknown);
+    assert!(explain.source.is_none());
+    assert!(!explain.visible_idle);
+    assert_eq!(
+        explain.fallback_reason.as_deref(),
+        Some("no_screen_manifest")
+    );
+
+    assert_eq!(detect(Agent::Solen, "").state, AgentState::Unknown);
+    assert_eq!(detect(Agent::Mastracode, "").state, AgentState::Idle);
+}
+
+#[test]
 fn rule_semantics_apply_gates_priority_and_line_regex() {
     with_manifest_dirs("rule-semantics", || {
         write_local_codex(&rules_manifest(

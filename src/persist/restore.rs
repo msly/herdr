@@ -560,10 +560,19 @@ fn restore_tab(
             .map(reported_resume_from_snapshot);
         let restored_agent_session =
             restored_terminal_agent_session(saved_agent_session, startup.duplicate_agent_session);
-        let initial_restore_agent = startup
+        let initial_restore = startup
             .restore_plan
             .as_ref()
-            .and_then(|plan| crate::detect::parse_agent_label(&plan.agent));
+            .and_then(|plan| crate::detect::parse_agent_label(&plan.agent))
+            .map(|agent| {
+                // A restored Solen command has not opened its ACP session yet.
+                let state = if agent == crate::detect::Agent::Solen {
+                    AgentState::Unknown
+                } else {
+                    AgentState::Idle
+                };
+                (agent, state)
+            });
 
         let old_pane_id = reverse_id_map.get(id).copied();
         let public_pane_id = old_pane_id
@@ -609,10 +618,10 @@ fn restore_tab(
                 (Some(_), None) => {}
                 (None, _) => {}
             }
-            if let Some(agent) = initial_restore_agent {
+            if let Some((agent, state)) = initial_restore {
                 let _ = terminal.set_detected_state_with_screen_signals_at(
                     Some(agent),
-                    AgentState::Idle,
+                    state,
                     false,
                     false,
                     false,
@@ -711,10 +720,10 @@ fn restore_tab(
                     (Some(_), None) => {}
                     (None, _) => {}
                 }
-                if let Some(agent) = initial_restore_agent {
+                if let Some((agent, state)) = initial_restore {
                     let _ = terminal.set_detected_state_with_screen_signals_at(
                         Some(agent),
-                        AgentState::Idle,
+                        state,
                         false,
                         false,
                         false,
@@ -1840,6 +1849,17 @@ mod tests {
     #[tokio::test]
     #[cfg(unix)]
     async fn native_agent_restore_defers_runtime_launch() {
+        assert_deferred_agent_restore(false).await;
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn solen_restore_is_unknown_before_the_tui_reports_ready() {
+        assert_deferred_agent_restore(true).await;
+    }
+
+    #[cfg(unix)]
+    async fn assert_deferred_agent_restore(solen: bool) {
         let cwd = std::env::current_dir().unwrap();
         let snapshot = SessionSnapshot {
             version: super::super::snapshot::SNAPSHOT_VERSION,
@@ -1862,13 +1882,25 @@ mod tests {
                             label: None,
                             agent_name: None,
                             managed_agent_kind: None,
-                            agent_session: Some(super::super::snapshot::PaneAgentSessionSnapshot {
-                                source: "herdr:codex".into(),
-                                agent: "codex".into(),
-                                kind: crate::agent_resume::AgentSessionRefKind::Id,
-                                value: "codex-session".into(),
+                            agent_session: (!solen).then(|| {
+                                super::super::snapshot::PaneAgentSessionSnapshot {
+                                    source: "herdr:codex".into(),
+                                    agent: "codex".into(),
+                                    kind: crate::agent_resume::AgentSessionRefKind::Id,
+                                    value: "codex-session".into(),
+                                }
                             }),
-                            agent_resume: None,
+                            agent_resume: solen.then(|| {
+                                super::super::snapshot::PaneAgentResumeSnapshot {
+                                    source: "solen-tui".into(),
+                                    agent: "solen".into(),
+                                    argv: vec![
+                                        "solen-tui".into(),
+                                        "--resume".into(),
+                                        "solen-session".into(),
+                                    ],
+                                }
+                            }),
                             launch_argv: None,
                         },
                     )]),
@@ -1908,6 +1940,13 @@ mod tests {
             terminal.pending_agent_resume_plan.is_some(),
             "restored native agent panes should defer resume until client terminal context is known"
         );
+        if solen {
+            assert_eq!(
+                terminal.effective_known_agent(),
+                Some(crate::detect::Agent::Solen)
+            );
+            assert_eq!(terminal.state, AgentState::Unknown);
+        }
         assert!(
             !terminal.respawn_shell_on_exit,
             "deferred agent resume should not use native restore lifecycle before launch"

@@ -1832,8 +1832,12 @@ impl TerminalState {
             .persisted_agent_session
             .as_ref()
             .is_some_and(|session| session.source != source || session.agent != agent_label);
-        let process_owns_agent =
-            crate::detect::parse_agent_label(agent_label).is_some_and(|agent| {
+        // Solen releases before exiting or after losing ACP. The watcher is
+        // reset on release, so it cannot later clear a preserved foreground
+        // identity by observing that same process exit.
+        let solen_released = source == "solen-tui" && agent_label == "solen";
+        let process_owns_agent = !solen_released
+            && crate::detect::parse_agent_label(agent_label).is_some_and(|agent| {
                 self.detected_agent == Some(agent) && self.recent_agent_process_exit.is_none()
             });
 
@@ -2522,6 +2526,37 @@ mod tests {
         assert_eq!(terminal.agent_name.as_deref(), Some("reviewer"));
         assert!(terminal.reconcile_managed_agent_at(now + Duration::from_secs(2), true));
         assert_eq!(terminal.agent_name, None);
+    }
+
+    #[test]
+    fn solen_managed_readiness_requires_a_ready_report() {
+        let mut terminal = test_terminal();
+        let now = Instant::now();
+        let settled = now + Duration::from_millis(100);
+        terminal.begin_managed_agent(
+            "reviewer".into(),
+            Agent::Solen,
+            now,
+            Duration::from_millis(100),
+            Duration::from_secs(1),
+        );
+        let fallback = crate::detect::detect_agent(Some(Agent::Solen), "");
+        terminal.set_detected_state(Some(Agent::Solen), fallback.state);
+        terminal.reconcile_managed_agent_at(settled, false);
+        assert_eq!(terminal.state, AgentState::Unknown);
+        assert!(terminal.managed_agent_launch_pending());
+        assert!(!terminal.managed_agent_interactive_ready());
+
+        for (seq, state, ready) in [(1, AgentState::Blocked, false), (2, AgentState::Idle, true)] {
+            terminal.set_hook_authority("solen-tui".into(), "solen".into(), state, None, Some(seq));
+            terminal.set_detected_state(Some(Agent::Solen), fallback.state);
+            terminal.reconcile_managed_agent_at(settled, false);
+            assert_eq!(terminal.state, state);
+            assert_eq!(terminal.managed_agent_launch_pending(), !ready);
+            assert_eq!(terminal.managed_agent_interactive_ready(), ready);
+            assert!(!terminal.full_lifecycle_hook_authority_active());
+            assert_eq!(terminal.agent_name.as_deref(), Some("reviewer"));
+        }
     }
 
     #[test]
@@ -6080,6 +6115,38 @@ mod tests {
         let terminal = test_terminal().with_launch_argv(vec!["just".into(), "dev".into()]);
 
         assert!(!terminal.is_agent_terminal());
+    }
+
+    #[test]
+    fn solen_release_clears_identity_even_before_the_process_exits() {
+        let mut terminal = test_terminal();
+        terminal.restore_managed_agent("solen-test".into(), Agent::Solen);
+        terminal.set_detected_state(Some(Agent::Solen), AgentState::Unknown);
+        terminal.set_hook_authority(
+            "solen-tui".into(),
+            "solen".into(),
+            AgentState::Idle,
+            None,
+            Some(10),
+        );
+        terminal.restore_reported_resume(crate::agent_resume::ReportedAgentResume {
+            source: "solen-tui".into(),
+            agent: "solen".into(),
+            argv: vec!["solen-tui".into(), "--resume".into(), "session".into()],
+        });
+        assert!(terminal
+            .release_agent_with_mutation("other", "solen", Some(11))
+            .is_none());
+        assert!(terminal
+            .release_agent_with_mutation("solen-tui", "solen", Some(10))
+            .is_none());
+        let mutation = terminal
+            .release_agent_with_mutation("solen-tui", "solen", Some(11))
+            .unwrap();
+        assert!(mutation.agent_released);
+        assert!(!terminal.is_agent_terminal());
+        assert!(terminal.reported_resume.is_none());
+        assert_eq!(terminal.state, AgentState::Unknown);
     }
 
     #[test]

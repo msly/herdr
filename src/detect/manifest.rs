@@ -540,18 +540,19 @@ fn fallback_explain(
             )
         })
         .unwrap_or((None, Vec::new(), None, None, None, false));
-    let known_agent = agent.is_some();
+    // A process alone does not show that Solen's composer is ready.
+    let (state, fallback_reason) = match agent {
+        Some(Agent::Solen) if source.is_none() => (AgentState::Unknown, Some("no_screen_manifest")),
+        Some(_) => (AgentState::Idle, Some(DEFAULT_KNOWN_AGENT_IDLE_FALLBACK)),
+        None => (AgentState::Unknown, None),
+    };
     let remote_update_status = include_update_status
         .then(|| agent.and_then(remote_update_status))
         .flatten();
 
     DetectionExplain {
         agent: agent.map(|agent| agent_label(agent).to_string()),
-        state: if known_agent {
-            AgentState::Idle
-        } else {
-            AgentState::Unknown
-        },
+        state,
         source,
         matched_rule: None,
         screen_detection_skipped: false,
@@ -560,7 +561,7 @@ fn fallback_explain(
         visible_working: false,
         skip_state_update: false,
         skipped_update_reason: None,
-        fallback_reason: known_agent.then(|| DEFAULT_KNOWN_AGENT_IDLE_FALLBACK.to_string()),
+        fallback_reason: fallback_reason.map(str::to_string),
         evaluated_rules,
         warning,
         manifest_version,

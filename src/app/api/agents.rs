@@ -178,6 +178,15 @@ impl App {
         let Some(expected_agent) = terminal.effective_known_agent() else {
             return Err(agent_not_ready(id, &params.target));
         };
+        if expected_agent == crate::detect::Agent::Solen
+            && terminal.state == crate::detect::AgentState::Unknown
+        {
+            return Err(encode_error(
+                id,
+                "agent_not_ready",
+                format!("agent {} has not reported a ready state", params.target),
+            ));
+        }
         if terminal.managed_agent_launch_pending() {
             return Err(agent_not_ready(id, &params.target));
         }
@@ -774,6 +783,66 @@ mod tests {
             .is_err(),
             "blocked prompt wrote or scheduled terminal input"
         );
+    }
+
+    #[tokio::test]
+    async fn solen_prompt_requires_readiness_but_send_keys_does_not() {
+        let mut app = app_with_agent();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_agent_name("reviewer".into());
+        let (runtime, mut rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        app.state.insert_test_runtime(pane_id, runtime);
+
+        let prompt = AgentPromptParams {
+            target: "reviewer".into(),
+            text: "hello".into(),
+            wait: None,
+        };
+        for (state, code) in [
+            (AgentState::Unknown, "agent_not_ready"),
+            (AgentState::Blocked, "agent_blocked"),
+        ] {
+            app.state
+                .terminals
+                .get_mut(&terminal_id)
+                .unwrap()
+                .set_detected_state(Some(Agent::Solen), state);
+            let response = run_deferred_agent_prompt(&mut app, "req-prompt", prompt.clone());
+            let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
+            assert_eq!(error.error.code, code);
+            assert!(rx.try_recv().is_err());
+
+            let response = app.handle_agent_send_keys(
+                "req-keys".into(),
+                AgentSendKeysParams {
+                    target: "reviewer".into(),
+                    keys: vec!["esc".into()],
+                },
+            );
+            let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+            assert!(matches!(success.result, ResponseResult::Ok {}));
+            assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"\x1b"));
+        }
+
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .set_detected_state(Some(Agent::Solen), AgentState::Idle);
+        let response = run_deferred_agent_prompt(&mut app, "req-ready", prompt);
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        let ResponseResult::AgentPrompted { agent } = success.result else {
+            panic!("expected prompted response");
+        };
+        assert_eq!(agent.agent.as_deref(), Some("solen"));
+        assert_eq!(agent.agent_status, AgentStatus::Idle);
+        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"hello"));
+        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"\r"));
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]

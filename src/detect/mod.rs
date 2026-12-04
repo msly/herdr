@@ -65,10 +65,11 @@ pub enum Agent {
     Letta,
     Maki,
     Muse,
+    Solen,
 }
 
 impl Agent {
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 25] = [
         Self::Pi,
         Self::Claude,
         Self::Codex,
@@ -93,6 +94,7 @@ impl Agent {
         Self::Letta,
         Self::Maki,
         Self::Muse,
+        Self::Solen,
     ];
 
     pub const SCREEN_MANIFEST_AGENTS: [Self; 22] = [
@@ -147,6 +149,7 @@ pub fn agent_label(agent: Agent) -> &'static str {
         Agent::Letta => "letta",
         Agent::Maki => "maki",
         Agent::Muse => "muse",
+        Agent::Solen => "solen",
     }
 }
 
@@ -182,6 +185,7 @@ pub fn interactive_agent_executable(agent: Agent) -> &'static str {
         Agent::Letta => "letta",
         Agent::Maki => "maki",
         Agent::Muse => "muse",
+        Agent::Solen => "solen-tui",
     }
 }
 
@@ -222,6 +226,7 @@ fn lookup_agent(name: &str) -> Option<Agent> {
         "letta" | "letta-code" | "letta code" => Some(Agent::Letta),
         "maki" => Some(Agent::Maki),
         "muse" | "muse-code" | "muse-cli" => Some(Agent::Muse),
+        "solen" | "solen-tui" => Some(Agent::Solen),
         _ if is_muse_versioned_binary(name) => Some(Agent::Muse),
         _ => None,
     }
@@ -243,7 +248,8 @@ fn is_muse_versioned_binary(name: &str) -> bool {
 /// Identify which agent is running from the process name.
 /// Returns `None` for plain shells or unrecognized programs.
 pub fn identify_agent(process_name: &str) -> Option<Agent> {
-    parse_agent_label(process_name)
+    // Solen is identified from argv, never from a label or process name alone.
+    parse_agent_label(process_name).filter(|agent| *agent != Agent::Solen)
 }
 
 pub fn identify_agent_in_job(job: &crate::platform::ForegroundJob) -> Option<(Agent, String)> {
@@ -259,24 +265,17 @@ pub fn identify_agent_process_in_job(
         .iter()
         .find(|process| process.pid == job.process_group_id)
     {
-        let candidate = normalized_process_name(process);
-        if let Some(agent) = identify_agent(&candidate) {
-            if agent != Agent::Letta || is_interactive_letta_process(process) {
-                return Some((agent, candidate, process.pid));
-            }
+        if let Some((agent, candidate)) = identify_interactive_agent_process(process) {
+            return Some((agent, candidate, process.pid));
         }
     }
 
     let mut best: Option<(u8, Agent, String, u32)> = None;
 
     for process in &job.processes {
-        let candidate = normalized_process_name(process);
-        let Some(agent) = identify_agent(&candidate) else {
+        let Some((agent, candidate)) = identify_interactive_agent_process(process) else {
             continue;
         };
-        if agent == Agent::Letta && !is_interactive_letta_process(process) {
-            continue;
-        }
         let score = process_priority(process, &candidate);
 
         match &best {
@@ -286,6 +285,26 @@ pub fn identify_agent_process_in_job(
     }
 
     best.map(|(_, agent, name, pid)| (agent, name, pid))
+}
+
+fn identify_interactive_agent_process(
+    process: &crate::platform::ForegroundProcess,
+) -> Option<(Agent, String)> {
+    if let Some([argv0, args @ ..]) = process.argv.as_deref() {
+        let executable = path_basename(argv0);
+        if executable.eq_ignore_ascii_case(interactive_agent_executable(Agent::Solen))
+            || executable.eq_ignore_ascii_case("solen-tui.exe")
+        {
+            let noninteractive = args
+                .iter()
+                .any(|arg| flag_matches(arg, &["--smoke", "-h", "--help", "-V", "--version"]));
+            return (!noninteractive).then(|| (Agent::Solen, argv0.clone()));
+        }
+    }
+
+    let candidate = normalized_process_name(process);
+    let agent = identify_agent(&candidate)?;
+    (agent != Agent::Letta || is_interactive_letta_process(process)).then_some((agent, candidate))
 }
 
 /// Detect the state of an agent from the live terminal tail snapshot.
@@ -1065,6 +1084,8 @@ mod tests {
         assert_eq!(parse_agent_label("letta-code"), Some(Agent::Letta));
         assert_eq!(parse_agent_label("maki"), Some(Agent::Maki));
         assert_eq!(parse_agent_label("kilo-code"), Some(Agent::Kilo));
+        assert_eq!(parse_agent_label("solen"), Some(Agent::Solen));
+        assert_eq!(parse_agent_label("solen-tui"), Some(Agent::Solen));
     }
 
     #[test]
@@ -1110,9 +1131,11 @@ mod tests {
             (Agent::Letta, "letta"),
             (Agent::Maki, "maki"),
             (Agent::Muse, "muse"),
+            (Agent::Solen, "solen-tui"),
         ];
         assert_eq!(expected.len(), Agent::ALL.len());
         for (agent, executable) in expected {
+            assert!(Agent::ALL.contains(&agent));
             assert_eq!(interactive_agent_executable(agent), executable);
         }
     }
@@ -1123,6 +1146,8 @@ mod tests {
         assert_eq!(parse_canonical_agent_label("Pi"), None);
         assert_eq!(parse_canonical_agent_label(" pi "), None);
         assert_eq!(parse_canonical_agent_label("opencode.exe"), None);
+        assert_eq!(parse_canonical_agent_label("solen"), Some(Agent::Solen));
+        assert_eq!(parse_canonical_agent_label("solen-tui"), None);
     }
 
     #[test]
@@ -1161,6 +1186,8 @@ mod tests {
         assert_eq!(identify_agent("muse-bin"), None);
         assert_eq!(identify_agent("muse-bin-"), None);
         assert_eq!(identify_agent("muse-binary"), None);
+        assert_eq!(identify_agent("solen"), None);
+        assert_eq!(identify_agent("solen-tui"), None);
     }
 
     #[test]
@@ -1359,6 +1386,70 @@ mod tests {
             )],
         };
         assert_eq!(identify_agent_in_job(&source_checkout), None);
+    }
+
+    #[test]
+    fn identify_agent_in_job_detects_only_the_interactive_solen_tui() {
+        for tui_pid in [42, 43] {
+            for argv in [
+                vec!["solen-tui"],
+                vec!["/opt/agent tools/solen-tui", "--resume", "session-id"],
+                vec![r"C:\Program Files\Solen\solen-tui.exe", "--cwd=workspace"],
+            ] {
+                let job = crate::platform::ForegroundJob {
+                    process_group_id: 42,
+                    processes: vec![
+                        foreground_process(tui_pid, "solen-tui", &argv),
+                        foreground_process(44, "solen", &["solen", "acp"]),
+                    ],
+                };
+                assert_eq!(
+                    identify_agent_process_in_job(&job),
+                    Some((Agent::Solen, argv[0].into(), tui_pid))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn identify_agent_in_job_rejects_noninteractive_solen_processes() {
+        let rejected_argv: &[(&str, &[&str])] = &[
+            ("solen", &["solen"]),
+            ("solen", &["/usr/bin/solen", "acp"]),
+            ("solen", &["solen", "run"]),
+            ("solen", &["solen", "models"]),
+            ("solen-tui", &["solen-tui", "--smoke"]),
+            ("solen-tui", &["solen-tui", "-h"]),
+            ("solen-tui", &["solen-tui", "--help"]),
+            ("solen-tui", &["solen-tui", "-V"]),
+            ("solen-tui", &["solen-tui", "--version"]),
+            (
+                "solen-tui",
+                &["/opt/agent tools/solen-tui", "--cwd=.", "--smoke"],
+            ),
+            ("solen-tui", &["solen", "acp"]),
+            ("node", &["node", "/usr/bin/solen-tui"]),
+        ];
+        for pid in [42, 43] {
+            for &(name, argv) in rejected_argv {
+                let job = crate::platform::ForegroundJob {
+                    process_group_id: 42,
+                    processes: vec![foreground_process(pid, name, argv)],
+                };
+                assert_eq!(identify_agent_process_in_job(&job), None, "{pid}: {argv:?}");
+            }
+        }
+
+        let mut process = foreground_process(42, "solen-tui", &["solen-tui", "--smoke"]);
+        process.argv = None;
+        process.argv0 = Some("solen-tui".into());
+        let mut job = crate::platform::ForegroundJob {
+            process_group_id: 42,
+            processes: vec![process],
+        };
+        assert_eq!(identify_agent_process_in_job(&job), None);
+        job.processes[0].cmdline = None;
+        assert_eq!(identify_agent_process_in_job(&job), None);
     }
 
     #[test]
