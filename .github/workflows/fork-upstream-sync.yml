@@ -1,0 +1,262 @@
+name: Solen fork upstream sync
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: Upstream release tag to sync onto (defaults to latest herdrdev/herdr release)
+        required: false
+        type: string
+      dry_run:
+        description: Rebase and run verification checks without pushing branches or tagging
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: solen-fork-upstream-sync
+  cancel-in-progress: false
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  sync:
+    if: github.repository != 'herdrdev/herdr'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve target upstream release
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.upstream_tag }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$INPUT_TAG" ]]; then
+            upstream_tag="$INPUT_TAG"
+          else
+            upstream_tag="$(gh api repos/herdrdev/herdr/releases/latest --jq .tag_name)"
+          fi
+          if [[ ! "$upstream_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "error: expected an upstream stable tag vX.Y.Z, got '$upstream_tag'" >&2
+            exit 1
+          fi
+          fork_tag="solen-${upstream_tag}-1"
+          existing_count="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/solen-${upstream_tag}-" --jq 'length')"
+          {
+            echo "upstream_tag=$upstream_tag"
+            echo "fork_tag=$fork_tag"
+          } >> "$GITHUB_OUTPUT"
+          if [[ "$existing_count" -gt 0 && "$DRY_RUN" != "true" ]]; then
+            echo "Upstream release $upstream_tag is already synced on $GITHUB_REPOSITORY ($existing_count tag(s))."
+            echo "should_sync=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Syncing $GITHUB_REPOSITORY onto upstream $upstream_tag (dry_run=$DRY_RUN)."
+            echo "should_sync=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        if: steps.check.outputs.should_sync == 'true'
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: local/solen
+
+      - name: Rebase Solen and fork layers onto upstream release
+        id: rebase
+        if: steps.check.outputs.should_sync == 'true'
+        shell: bash
+        env:
+          UPSTREAM_TAG: ${{ steps.check.outputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git fetch origin \
+            refs/heads/master:refs/remotes/origin/master \
+            refs/heads/feat/solen-agent:refs/remotes/origin/feat/solen-agent \
+            refs/heads/local/solen:refs/remotes/origin/local/solen
+          git remote add upstream https://github.com/herdrdev/herdr.git
+          git fetch upstream "refs/tags/${UPSTREAM_TAG}:refs/tags/${UPSTREAM_TAG}"
+
+          old_feature="$(git rev-parse refs/remotes/origin/feat/solen-agent)"
+          old_local="$(git rev-parse refs/remotes/origin/local/solen)"
+          target="$(git rev-parse "refs/tags/${UPSTREAM_TAG}^{commit}")"
+          {
+            echo "old_feature=$old_feature"
+            echo "old_local=$old_local"
+            echo "target=$target"
+          } >> "$GITHUB_OUTPUT"
+
+          git branch -f feat/solen-agent "$old_feature"
+          git checkout -B local/solen "$old_local"
+
+          record_rebase_failure() {
+            local layer="$1"
+            local conflicts
+            conflicts="$(git diff --name-only --diff-filter=U || true)"
+            {
+              echo "Phase: rebase ($layer)"
+              echo "Target: ${UPSTREAM_TAG} (${target})"
+              if [[ -n "$conflicts" ]]; then
+                echo "Conflicting files:"
+                printf '%s\n' "$conflicts"
+              fi
+            } > "$RUNNER_TEMP/sync-failure.txt"
+            git rebase --abort >/dev/null 2>&1 || true
+          }
+
+          if ! git rebase --no-autostash --no-update-refs "$target" feat/solen-agent; then
+            record_rebase_failure "feat/solen-agent"
+            exit 1
+          fi
+          new_feature="$(git rev-parse refs/heads/feat/solen-agent)"
+
+          if ! git rebase --no-autostash --no-update-refs --onto "$new_feature" "$old_feature" local/solen; then
+            record_rebase_failure "local/solen"
+            exit 1
+          fi
+
+      - name: Install Rust toolchain
+        if: steps.check.outputs.should_sync == 'true'
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # v1
+
+      - name: Install Zig
+        if: steps.check.outputs.should_sync == 'true'
+        uses: vercel-labs/setup-zig@83c1594f26b86da8a9a8ddd9b5ee5f3af0f96943 # v1.0.2
+        with:
+          version: 0.16.0
+
+      - name: Install Linux build tools
+        if: steps.check.outputs.should_sync == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build
+
+      - name: Run Solen and fork verification checks
+        if: steps.check.outputs.should_sync == 'true'
+        shell: bash
+        env:
+          UPSTREAM_TAG: ${{ steps.check.outputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          run_check() {
+            local label="$1"
+            shift
+            if ! "$@"; then
+              {
+                echo "Phase: verification ($label)"
+                echo "Target: ${UPSTREAM_TAG}"
+                echo "Command: $*"
+              } > "$RUNNER_TEMP/sync-failure.txt"
+              exit 1
+            fi
+          }
+
+          temp="$(mktemp -d)"
+          trap 'rm -rf -- "$temp"' EXIT
+          export HOME="$temp/home" TMPDIR="$temp"
+          export XDG_CONFIG_HOME="$temp/config" XDG_CACHE_HOME="$temp/cache" XDG_DATA_HOME="$temp/data"
+          export XDG_STATE_HOME="$temp/state" XDG_RUNTIME_DIR="$temp/run"
+          mkdir -p -- "$HOME" "$XDG_RUNTIME_DIR"
+
+          run_check "rustfmt" cargo fmt --all -- --check
+          run_check "solen unit tests" cargo test --bin herdr --locked solen
+          run_check "agent_resume tests" cargo test --bin herdr --locked agent_resume::tests
+          run_check "update tests" cargo test --bin herdr --locked update::tests -- --skip detect::manifest_update::tests --test-threads=1
+          run_check "remote update manifest tests" cargo test --bin herdr --locked remote::attach::tests::remote_update_manifest
+          run_check "remote preview manifest tests" cargo test --bin herdr --locked remote::attach::tests::remote_preview_manifest
+          run_check "unix installer tests" env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest scripts.test_unix_installer
+          run_check "clippy" cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Push synced branches and fork tag
+        if: steps.check.outputs.should_sync == 'true' && inputs.dry_run != true
+        shell: bash
+        env:
+          FORK_PUSH_KEY: ${{ secrets.FORK_PUSH_KEY }}
+          UPSTREAM_TAG: ${{ steps.check.outputs.upstream_tag }}
+          FORK_TAG: ${{ steps.check.outputs.fork_tag }}
+          OLD_FEATURE: ${{ steps.rebase.outputs.old_feature }}
+          OLD_LOCAL: ${{ steps.rebase.outputs.old_local }}
+          TARGET: ${{ steps.rebase.outputs.target }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$FORK_PUSH_KEY" ]]; then
+            echo "Phase: push" > "$RUNNER_TEMP/sync-failure.txt"
+            echo "Missing FORK_PUSH_KEY Actions secret." >> "$RUNNER_TEMP/sync-failure.txt"
+            exit 1
+          fi
+
+          ssh_dir="$(mktemp -d)"
+          chmod 700 "$ssh_dir"
+          trap 'rm -rf -- "$ssh_dir"' EXIT
+          printf '%s\n' "$FORK_PUSH_KEY" > "$ssh_dir/key"
+          chmod 600 "$ssh_dir/key"
+          ssh-keyscan -t ed25519 github.com > "$ssh_dir/known_hosts" 2>/dev/null
+          export GIT_SSH_COMMAND="ssh -i $ssh_dir/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$ssh_dir/known_hosts -o StrictHostKeyChecking=yes"
+
+          ssh_url="git@github.com:${GITHUB_REPOSITORY}.git"
+          if git merge-base --is-ancestor refs/remotes/origin/master "$TARGET"; then
+            git push "$ssh_url" "${TARGET}:refs/heads/master"
+          fi
+          git push "$ssh_url" \
+            "--force-with-lease=refs/heads/feat/solen-agent:${OLD_FEATURE}" \
+            refs/heads/feat/solen-agent:refs/heads/feat/solen-agent
+          git push "$ssh_url" \
+            "--force-with-lease=refs/heads/local/solen:${OLD_LOCAL}" \
+            refs/heads/local/solen:refs/heads/local/solen
+
+          git tag -a "$FORK_TAG" refs/heads/local/solen -m "Solen fork release $FORK_TAG (upstream $UPSTREAM_TAG)"
+          git push "$ssh_url" "refs/tags/${FORK_TAG}"
+
+      - name: Open or update failure alert issue
+        if: failure() && steps.check.outputs.should_sync == 'true' && inputs.dry_run != true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_TAG: ${{ steps.check.outputs.upstream_tag }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          title="Upstream sync failed for ${UPSTREAM_TAG}"
+          body="$(python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          tag = os.environ["UPSTREAM_TAG"]
+          run_url = os.environ["RUN_URL"]
+          failure_file = Path(os.environ["RUNNER_TEMP"]) / "sync-failure.txt"
+          details = failure_file.read_text(encoding="utf-8").strip() if failure_file.is_file() else ""
+          parts = [
+              f"Automated upstream sync onto `{tag}` failed and did not push branches or publish a fork release.",
+              "",
+              f"- Workflow run: {run_url}",
+          ]
+          if details:
+              parts += ["", "```text", details, "```"]
+          parts += [
+              "",
+              "To sync and resolve manually in your local checkout:",
+              "```sh",
+              f"./scripts/fork-build-install.sh --sync {tag}",
+              "```",
+          ]
+          print("\n".join(parts))
+          PY
+          )"
+          existing="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "in:title \"${title}\"" --json number,title --jq ".[] | select(.title == \"${title}\") | .number" | head -n 1 || true)"
+          if [[ -n "$existing" ]]; then
+            gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          fi
