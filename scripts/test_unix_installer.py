@@ -50,10 +50,11 @@ esac
         self._write_executable(
             "curl",
             """#!/bin/sh
-: > "$FAKE_CURL_MARKER"
+: >> "$FAKE_CURL_MARKER"
 out=""
 previous=""
 for argument in "$@"; do
+  url="$argument"
   if [ "$previous" = "-o" ]; then
     out="$argument"
     break
@@ -63,6 +64,7 @@ done
 if [ -n "$out" ]; then
   cp "$FAKE_PAYLOAD" "$out"
 else
+  printf '%s\\n' "$url" > "$FAKE_CURL_MARKER"
   cat "$FAKE_MANIFEST"
 fi
 """,
@@ -156,6 +158,19 @@ exec {sha256sum} "$@"
 
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual((self.install_dir / "herdr").read_bytes(), self.payload.read_bytes())
+
+    def test_manifest_url_override_and_empty_fallback(self) -> None:
+        for override, expected in (
+            ("https://example.invalid/fork/latest.json", "https://example.invalid/fork/latest.json"),
+            ("", "https://herdr.dev/latest.json"),
+        ):
+            with self.subTest(override=override):
+                (self.bin_dir / "sha256sum").unlink(missing_ok=True)
+                result = self._run_installer(
+                    self.expected_sha256, extra_env={"HERDR_MANIFEST_URL": override}
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((self.root / "curl-called").read_text().strip(), expected)
 
     def test_android_is_rejected_before_replacing_existing_binary(self) -> None:
         self.install_dir.mkdir()

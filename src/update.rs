@@ -325,12 +325,32 @@ impl ReleaseInfo {
     }
 }
 
+fn manifest_url<'a>(override_url: Option<&'a str>, default: &'a str) -> &'a str {
+    override_url
+        .filter(|url| !url.is_empty())
+        .unwrap_or(default)
+}
+
+pub(crate) fn stable_manifest_url() -> &'static str {
+    manifest_url(
+        option_env!("HERDR_STABLE_MANIFEST_URL"),
+        STABLE_UPDATE_MANIFEST_URL,
+    )
+}
+
+pub(crate) fn preview_manifest_url() -> &'static str {
+    manifest_url(
+        option_env!("HERDR_PREVIEW_MANIFEST_URL"),
+        PREVIEW_UPDATE_MANIFEST_URL,
+    )
+}
+
 fn fetch_update_manifest() -> Result<UpdateManifest, String> {
-    fetch_json_manifest(STABLE_UPDATE_MANIFEST_URL)
+    fetch_json_manifest(stable_manifest_url())
 }
 
 fn fetch_preview_manifest() -> Result<PreviewManifest, String> {
-    fetch_json_manifest(PREVIEW_UPDATE_MANIFEST_URL)
+    fetch_json_manifest(preview_manifest_url())
 }
 
 fn fetch_json_manifest<T>(url: &str) -> Result<T, String>
@@ -2801,6 +2821,16 @@ mod tests {
     };
     use std::sync::{Mutex, OnceLock};
     use std::thread;
+
+    #[test]
+    fn manifest_url_defaults_when_override_is_missing_or_empty() {
+        for default in [STABLE_UPDATE_MANIFEST_URL, PREVIEW_UPDATE_MANIFEST_URL] {
+            assert_eq!(manifest_url(None, default), default);
+            assert_eq!(manifest_url(Some(""), default), default);
+            let custom = "https://example.invalid/fork/manifest.json";
+            assert_eq!(manifest_url(Some(custom), default), custom);
+        }
+    }
 
     fn saved_machine(
         label: &str,

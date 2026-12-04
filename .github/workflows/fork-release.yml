@@ -1,0 +1,267 @@
+name: Solen fork release
+
+on:
+  push:
+    tags:
+      - "solen-*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing solen-* tag to build and publish
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  RUST_TOOLCHAIN_VERSION: 1.96.1
+
+jobs:
+  source:
+    if: github.repository != 'herdrdev/herdr' && !github.event.deleted
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.name }}
+      tag_object: ${{ steps.source.outputs.tag_object }}
+      commit: ${{ steps.source.outputs.commit }}
+      metadata: ${{ steps.source.outputs.metadata }}
+    steps:
+      - name: Select an existing Solen tag
+        id: tag
+        env:
+          MANUAL_TAG: ${{ inputs.tag }}
+        run: |
+          case "$GITHUB_EVENT_NAME:$GITHUB_REF_TYPE" in
+            push:tag) tag="$GITHUB_REF_NAME" ;;
+            workflow_dispatch:*) tag="$MANUAL_TAG" ;;
+            *) echo "error: expected a tag push or manual dispatch" >&2; exit 1 ;;
+          esac
+          if [[ ! "$tag" =~ ^solen-[A-Za-z0-9._-]+$ ]] || ! git check-ref-format "refs/tags/$tag"; then
+            echo "error: expected a valid solen-* tag using letters, digits, dots, underscores or dashes" >&2
+            exit 1
+          fi
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "$tag" ]]; then
+            echo "error: the dispatch ref and release tag must match when dispatching from a tag" >&2
+            exit 1
+          fi
+          echo "name=$tag" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: refs/tags/${{ steps.tag.outputs.name }}
+          persist-credentials: false
+
+      - name: Pin the tag and read its release metadata
+        id: source
+        env:
+          RELEASE_TAG: ${{ steps.tag.outputs.name }}
+        run: |
+          tag_ref="refs/tags/$RELEASE_TAG"
+          tag_object="$(git rev-parse --verify "$tag_ref")"
+          commit="$(git rev-parse --verify "$tag_ref^{commit}")"
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_SHA" != "$tag_object" && "$GITHUB_SHA" != "$commit" ]]; then
+            echo "error: $tag_ref no longer matches the triggering revision" >&2
+            exit 1
+          fi
+          {
+            echo "tag_object=$tag_object"
+            echo "commit=$commit"
+          } >> "$GITHUB_OUTPUT"
+          python3 -B - <<'PY'
+          import json
+          import os
+          import re
+          import tomllib
+          from pathlib import Path
+
+          from scripts.changelog import read_endpoint_protocol_generation, read_protocol_version
+
+          with Path("Cargo.toml").open("rb") as cargo:
+              version = tomllib.load(cargo)["package"]["version"]
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+              raise SystemExit(f"Cargo version is not supported by the Herdr updater: {version}")
+          metadata = {
+              "version": version,
+              "protocol": read_protocol_version(),
+              "endpoint_generation": read_endpoint_protocol_generation(),
+          }
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              print(f"metadata={json.dumps(metadata)}", file=output)
+          PY
+
+  build:
+    needs: source
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            platform: linux-x86_64
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+            platform: linux-aarch64
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            platform: macos-aarch64
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            platform: macos-x86_64
+    env:
+      TARGET: ${{ matrix.target }}
+      ASSET_NAME: herdr-${{ matrix.platform }}
+      LIBGHOSTTY_VT_OPTIMIZE: ReleaseFast
+      LIBGHOSTTY_VT_SIMD: 'true'
+      HERDR_BUILD_CHANNEL: preview
+      HERDR_BUILD_ID: ${{ needs.source.outputs.tag }}
+      HERDR_STABLE_MANIFEST_URL: https://github.com/${{ github.repository }}/releases/latest/download/latest.json
+      HERDR_PREVIEW_MANIFEST_URL: https://github.com/${{ github.repository }}/releases/latest/download/preview.json
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: ${{ needs.source.outputs.commit }}
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
+          targets: ${{ matrix.target }}
+
+      - name: Install Zig
+        uses: vercel-labs/setup-zig@83c1594f26b86da8a9a8ddd9b5ee5f3af0f96943 # v1.0.2
+        with:
+          version: 0.16.0
+
+      - name: Install Linux build tools
+        if: runner.os == 'Linux'
+        run: |
+          packages=(cmake ninja-build musl-tools)
+          if [[ "$TARGET" == aarch64-unknown-linux-musl ]]; then
+            packages+=(gcc-aarch64-linux-gnu crossbuild-essential-arm64)
+            echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
+          fi
+          sudo apt-get update
+          sudo apt-get install -y "${packages[@]}"
+
+      - name: Install macOS build tools
+        if: runner.os == 'macOS'
+        run: HOMEBREW_NO_AUTO_UPDATE=1 brew install cmake ninja
+
+      - name: Build and package the executable
+        run: |
+          cargo build --release --locked --target "$TARGET"
+          binary="target/$TARGET/release/herdr"
+          for url in "$HERDR_STABLE_MANIFEST_URL" "$HERDR_PREVIEW_MANIFEST_URL"; do
+            if ! LC_ALL=C grep -aFq -- "$url" "$binary"; then
+              echo "error: $binary does not embed $url; tag a commit with the fork URL overrides" >&2
+              exit 1
+            fi
+          done
+          # The Unix installer and updater consume a raw executable, not a tarball.
+          cp "$binary" "$ASSET_NAME"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: herdr-${{ matrix.platform }}
+          path: herdr-${{ matrix.platform }}
+          if-no-files-found: error
+
+  publish:
+    if: github.repository != 'herdrdev/herdr'
+    needs: [source, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: solen-fork-release-publish
+      cancel-in-progress: false
+    env:
+      RELEASE_TAG: ${{ needs.source.outputs.tag }}
+      RELEASE_TAG_OBJECT: ${{ needs.source.outputs.tag_object }}
+      RELEASE_COMMIT: ${{ needs.source.outputs.commit }}
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          pattern: herdr-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate update manifests for the fork
+        env:
+          SOURCE_METADATA: ${{ needs.source.outputs.metadata }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          tag = os.environ["RELEASE_TAG"]
+          commit = os.environ["RELEASE_COMMIT"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          compatibility = json.loads(os.environ["SOURCE_METADATA"])
+          version = compatibility.pop("version")
+          dist = Path("dist")
+          targets = ("linux-x86_64", "linux-aarch64", "macos-aarch64", "macos-x86_64")
+          expected = {f"herdr-{target}" for target in targets}
+          if {path.name for path in dist.iterdir()} != expected:
+              raise SystemExit(f"expected exactly these release binaries: {', '.join(sorted(expected))}")
+
+          urls, checksums = {}, {}
+          for target in targets:
+              name = f"herdr-{target}"
+              urls[target] = f"https://github.com/{repo}/releases/download/{tag}/{name}"
+              with (dist / name).open("rb") as binary:
+                  checksums[target] = hashlib.file_digest(binary, "sha256").hexdigest()
+
+          notes = f"Solen fork preview build {tag} from {commit}."
+          release = {**compatibility, "notes": notes, "assets": urls, "sha256": checksums}
+          latest = {"version": version, **release, "releases": {version: release}}
+          build = {
+              "base_version": version,
+              "commit": commit,
+              "built_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              **compatibility,
+              "assets": {target: {"url": urls[target], "sha256": checksums[target]} for target in targets},
+          }
+          preview = {
+              "schema_version": 1,
+              "channel": "preview",
+              "build_id": tag,
+              **build,
+              "notes": notes,
+              "builds": {tag: {**build, "tag": tag}},
+          }
+          for filename, manifest in (("latest.json", latest), ("preview.json", preview)):
+              (dist / filename).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          PY
+
+      - name: Upload to a draft and publish as Latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          verify_tag() {
+            local current
+            current="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" --jq '.object.sha')"
+            if [[ "$current" != "$RELEASE_TAG_OBJECT" ]]; then
+              echo "error: $RELEASE_TAG moved after resolving the build source" >&2
+              exit 1
+            fi
+          }
+          verify_tag
+          gh release create "$RELEASE_TAG" dist/herdr-* dist/latest.json dist/preview.json \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --target "$RELEASE_COMMIT" --draft \
+            --title "$RELEASE_TAG" --notes "Solen fork preview build $RELEASE_TAG from $RELEASE_COMMIT."
+          verify_tag
+          # Preview binaries still need a non-prerelease to serve /releases/latest/download/.
+          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --draft=false --prerelease=false --latest

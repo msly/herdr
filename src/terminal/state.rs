@@ -231,10 +231,16 @@ impl TerminalState {
 
     #[cfg(unix)]
     pub(crate) fn handoff_agent_state(&self) -> Option<HandoffAgentState> {
-        if !self.live_full_lifecycle_hook_authority() {
+        let authority = self.hook_authority.as_ref()?;
+        // Solen republishes on changes only. Carry its last report with the
+        // live PTY, without changing normal process detection or hook routing.
+        let live_solen = authority.source == "solen-tui"
+            && authority.agent_label == "solen"
+            && self.detected_agent == Some(Agent::Solen)
+            && self.recent_agent_process_exit.is_none();
+        if !live_solen && !self.live_full_lifecycle_hook_authority() {
             return None;
         }
-        let authority = self.hook_authority.as_ref()?;
         Some(HandoffAgentState {
             authority: authority.clone(),
             sequence: self.hook_report_sequences.get(&authority.source).copied(),
@@ -6115,6 +6121,32 @@ mod tests {
         let terminal = test_terminal().with_launch_argv(vec!["just".into(), "dev".into()]);
 
         assert!(!terminal.is_agent_terminal());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn solen_handoff_preserves_status_and_report_sequence_without_full_authority() {
+        let mut terminal = test_terminal();
+        terminal.set_hook_authority(
+            "solen-tui".into(),
+            "solen".into(),
+            AgentState::Idle,
+            None,
+            Some(10),
+        );
+        assert!(
+            terminal.handoff_agent_state().is_none(),
+            "report alone is not a live foreground job"
+        );
+        terminal.set_detected_state(Some(Agent::Solen), AgentState::Unknown);
+        let snapshot = serde_json::to_vec(&terminal.handoff_agent_state().unwrap()).unwrap();
+        let mut restored = test_terminal();
+        restored.restore_handoff_agent_state(serde_json::from_slice(&snapshot).unwrap());
+        restored.set_detected_state(Some(Agent::Solen), AgentState::Unknown);
+        assert_eq!(restored.state, AgentState::Idle);
+        assert!(!restored.full_lifecycle_hook_authority_active());
+        assert!(!restored.hook_report_is_newer("solen-tui", Some(10)));
+        assert!(restored.hook_report_is_newer("solen-tui", Some(11)));
     }
 
     #[test]
